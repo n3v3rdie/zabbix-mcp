@@ -1,0 +1,54 @@
+#
+# Zabbix MCP Server
+# Copyright (C) 2026 initMAX s.r.o.
+#
+# Usage:
+#   cp config.example.toml config.toml   # edit with your Zabbix details
+#   cp .env.example .env                 # optional: set MCP_HOST, MCP_PORT, MCP_AUTH_TOKEN
+#   docker compose up -d                 # start
+#   docker compose logs -f               # view logs
+#   docker compose down                  # stop
+#
+# Upgrade:
+#   git pull
+#   docker compose up -d --build
+#
+
+services:
+  zabbix-mcp-server:
+    build: .
+    container_name: zabbix-mcp-server
+    restart: unless-stopped
+    # MCP_HOST  - host interface to bind on the Docker host (default: 127.0.0.1)
+    # MCP_PORT  - port used inside the container and exposed on the Docker host (default: 8080)
+    # Set these in .env to override without editing this file.
+    # ADMIN_PORT - port published for the admin portal (default: 9090). The portal listens
+    # on [admin].port from config.toml; ADMIN_PORT must be the same number.
+    command: ["--config", "/etc/zabbix-mcp/config.toml", "--host", "0.0.0.0", "--port", "${MCP_PORT:-8080}"]
+    ports:
+      - "${MCP_HOST:-127.0.0.1}:${MCP_PORT:-8080}:${MCP_PORT:-8080}"
+      - "${MCP_HOST:-127.0.0.1}:${ADMIN_PORT:-9090}:${ADMIN_PORT:-9090}"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
+      - ADMIN_PORT=${ADMIN_PORT:-9090}
+    volumes:
+      - ./config.toml:/etc/zabbix-mcp/config.toml
+      - assets:/etc/zabbix-mcp/assets
+      - tls:/etc/zabbix-mcp/tls
+      - templates:/etc/zabbix-mcp/templates
+      - logs:/var/log/zabbix-mcp
+    healthcheck:
+      test: ["CMD", "/opt/zabbix-mcp/venv/bin/python", "-m", "zabbix_mcp.healthcheck", "${MCP_PORT:-8080}"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  assets:
+  tls:
+  templates:
+  logs:

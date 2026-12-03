@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "zabbix-metrics": {
+      "command": "scripts/run-metrics.sh"
+    }
+  }
+}

@@ -1,0 +1,61 @@
+# Metric analysis profile for Zabbix 7.4.
+# Upstream: initMAX/zabbix-mcp-server v1.45 (10d76bb).
+# AGPL-3.0-only. This file only narrows the catalog; the server is unchanged
+# apart from ${ENV} expansion of the Zabbix URL.
+#
+# Copy .env.example to .env and fill ZABBIX_URL and ZABBIX_API_TOKEN.
+# The token's Zabbix user needs read access to the host groups you analyse.
+# History and trends are included. Writes are not registered.
+
+[server]
+transport = "stdio"
+log_level = "info"
+# stdio owns stdout. Leave log_file empty so logs stay on stderr.
+compact_output = true
+register_write_tools = false
+# A day of raw history is larger than this. Prefer trend_get and
+# item_history_summary_get; use history_get for a short window.
+response_max_chars = 80000
+rate_limit = 300
+
+# Prefixes register every read method of that API object.
+# The names below the blank line are extension tools and must be exact.
+tools = [
+    "apiinfo",
+    "host",
+    "hostgroup",
+    "item",
+    "history",
+    "trend",
+    "trigger",
+    "problem",
+    "event",
+    "graph",
+    "host_status_get",
+    "hostgroup_overview_get",
+    "infrastructure_summary_get",
+    "item_history_summary_get",
+    "problem_active_get",
+    "anomaly_detect",
+    "capacity_forecast",
+    "item_threshold_search",
+    "graph_render",
+    "health_check",
+]
+
+[zabbix.default]
+url = "${ZABBIX_URL}"
+api_token = "${ZABBIX_API_TOKEN}"
+read_only = true
+verify_ssl = true
+# Set false only for a certificate Zabbix itself does not trust from this host.
+# verify_ssl = false
+# Empty timezone follows the API user, then the Zabbix frontend default.
+# timezone = "Europe/Moscow"
+# graph_render calls chart2.php and needs a read-only frontend login.
+# Leave commented until both variables are set in .env.
+# frontend_username = "${ZABBIX_FRONTEND_USERNAME}"
+# frontend_password = "${ZABBIX_FRONTEND_PASSWORD}"
+
+[admin]
+enabled = false

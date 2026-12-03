@@ -1,0 +1,1100 @@
+#
+# Zabbix MCP Server
+# Copyright (C) 2026 initMAX s.r.o.
+#
+# This program is free software: you can redistribute it and/or modify it under
+# the terms of the GNU Affero General Public License as published by the Free
+# Software Foundation, version 3.
+#
+
+"""Admin portal Starlette application — route registration and middleware."""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
+
+import jinja2
+
+from zabbix_mcp import __version__
+from zabbix_mcp.admin.audit_writer import write_audit
+from zabbix_mcp.admin.auth import SessionManager, LoginRateLimiter
+from zabbix_mcp.config import FORWARDED_BY, ignored_forwarded_warner, resolve_forwarded, trusted_proxy_matcher
+
+if TYPE_CHECKING:
+    from zabbix_mcp.config import AppConfig
+    from zabbix_mcp.client import ClientManager
+    from zabbix_mcp.token_store import TokenStore
+
+logger = logging.getLogger("zabbix_mcp.admin")
+
+TEMPLATE_DIR = Path(__file__).parent / "templates"
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+def _peer_ip(scope: dict) -> str:
+    """The client address of a request, for the POST rate limit.
+
+    The portal's outermost layer (``_ForwardedMiddleware``) has already put
+    the address a trusted proxy reports into the scope. A scope that did not
+    pass through it is resolved here the same way: for a peer in
+    ``[server].trusted_proxies`` the right-most ``X-Forwarded-For`` entry
+    that is not a trusted proxy, for anybody else the TCP peer. Never the
+    entries a client can put in front of the proxy's own - that would let
+    any client claim any IP.
+    """
+    if scope.get(FORWARDED_BY) is None:
+        admin_state = scope.get("app") and getattr(scope["app"], "state", None)
+        adm = getattr(admin_state, "admin_app", None) if admin_state is not None else None
+        if adm is not None:
+            # addresses and networks, as on the MCP endpoint: string equality
+            # never matched "10.0.0.0/24", so every user behind such a proxy
+            # shared the proxy's rate-limit bucket
+            is_trusted = getattr(adm, "is_trusted_proxy", None)
+            if is_trusted is None:
+                is_trusted = trusted_proxy_matcher(getattr(adm, "trusted_proxies", []) or [], warn=False)
+            scope = resolve_forwarded(scope, is_trusted)
+    client = scope.get("client") or ("", 0)
+    return client[0] or "unknown"
+
+
+class _ForwardedMiddleware:
+    """Outermost layer of the portal: who the client is and which scheme it used.
+
+    For a request through a proxy in ``[server].trusted_proxies`` the scope
+    carries the client and the scheme that proxy reports
+    (``config.resolve_forwarded``), so the login limit, the audit log, the
+    session and the ``Secure`` flag of the cookie all go by the same values
+    as the MCP endpoint. From anybody else ``X-Forwarded-*`` is not read:
+    uvicorn runs without its own proxy handling, which believed every
+    loopback peer whether it was listed or not.
+    """
+
+    def __init__(self, app, is_trusted) -> None:
+        self.app = app
+        self.state = app.state
+        self._is_trusted = is_trusted
+        self._note_ignored = ignored_forwarded_warner(is_trusted)
+
+    async def __call__(self, scope, receive, send):
+        resolved = resolve_forwarded(scope, self._is_trusted)
+        if resolved.get(FORWARDED_BY) is None:
+            self._note_ignored(scope)          # a local or private peer whose headers were not believed
+        await self.app(resolved, receive, send)
+
+
+class _BodyLimitMiddleware:
+    """Refuse a request body larger than its route can use (HTTP 413).
+
+    Nothing limited the body: Starlette caps one form field at 1 MB but takes
+    a thousand of them, and the login form is parsed before the credentials
+    are looked at, so one unauthenticated POST of a few hundred megabytes was
+    held in memory by the process that also serves MCP. The body is read up
+    to the limit before the app sees the request, so an oversized one is
+    never parsed, with or without a Content-Length.
+    """
+
+    LOGIN = 64 * 1024
+    FORM = 1024 * 1024
+    UPLOAD = 8 * 1024 * 1024          # logo (5 MB) and report templates
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+        self.state = app.state     # the layers hand the Starlette state outwards
+
+    def _limit(self, path: str) -> int:
+        if path in ("/login", "/oauth/login"):
+            return self.LOGIN
+        if path.startswith(("/settings/upload/", "/templates")):
+            return self.UPLOAD
+        return self.FORM
+
+    @staticmethod
+    async def _refuse(send: Any) -> None:
+        body = b"Request body too large"
+        await send({"type": "http.response.start", "status": 413, "headers": [
+            (b"content-type", b"text/plain; charset=utf-8"),
+            (b"content-length", str(len(body)).encode()),
+            (b"connection", b"close"),
+        ]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope.get("method") not in ("POST", "PUT", "PATCH"):
+            await self.app(scope, receive, send)
+            return
+        limit = self._limit(scope.get("path", ""))
+        for name, value in scope.get("headers", []):
+            if name == b"content-length":
+                try:
+                    if int(value) > limit:
+                        await self._refuse(send)
+                        return
+                except ValueError:
+                    pass
+        chunks: list[Any] = []
+        size = 0
+        trailing = None
+        while True:
+            message = await receive()
+            if message["type"] != "http.request":
+                trailing = message
+                break
+            chunks.append(message)
+            size += len(message.get("body", b""))
+            if size > limit:
+                await self._refuse(send)
+                return
+            if not message.get("more_body", False):
+                break
+        if trailing is not None:
+            chunks.append(trailing)
+        pending = list(chunks)
+
+        async def replay() -> Any:
+            if pending:
+                return pending.pop(0)
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+
+class _PostRateLimitMiddleware:
+    """ASGI middleware: rate-limit POST requests per client IP.
+
+    Keyed by client IP (not session cookie prefix) - rotating the cookie
+    must not create a fresh bucket.
+
+    Test-connection probes (`/servers/<name>/test`) are exempt because
+    `/servers` fan-outs one POST per server card on page load via
+    `hx-trigger="load"`. With 30+ servers (or a quick reload) this would
+    eat the bucket and silently leave half the cards stuck in "Checking..."
+    They are idempotent reads, no auth-state mutation, no write to disk.
+    """
+
+    # Path predicates evaluated against scope["path"]. The endpoint is
+    # `/servers/<server_name>/test` so we match by suffix.
+    EXEMPT_SUFFIXES = ("/test", "/test-new")
+
+    def __init__(self, app: Starlette, max_requests: int = 30, window: int = 60) -> None:
+        self.app = app
+        self.state = app.state  # Forward state access for Starlette compatibility
+        self.max_requests = max_requests
+        self.window = window
+        self._requests: dict[str, list[float]] = {}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            method = scope.get("method", "GET")
+            path = scope.get("path", "")
+            if method == "POST" and not (
+                path.startswith("/servers/") and path.endswith(self.EXEMPT_SUFFIXES)
+            ):
+                import time
+                key = _peer_ip(scope)
+                now = time.time()
+                if key not in self._requests:
+                    self._requests[key] = []
+                self._requests[key] = [t for t in self._requests[key] if now - t < self.window]
+                # Periodic cleanup: remove stale keys to prevent memory leak
+                if len(self._requests) > 1000:
+                    stale = [k for k, v in self._requests.items() if not v or now - v[-1] > self.window]
+                    for k in stale:
+                        del self._requests[k]
+                if len(self._requests[key]) >= self.max_requests:
+                    resp = Response("Rate limit exceeded. Max 30 POST requests per minute.", status_code=429)
+                    await resp(scope, receive, send)
+                    return
+                self._requests[key].append(now)
+        await self.app(scope, receive, send)
+
+
+# No plugins, no <base> pointing elsewhere, not framed by another site.
+# (Scripts stay inline in the templates for now.)
+_PORTAL_CSP = b"object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+
+
+class _SecurityHeadersMiddleware:
+    """ASGI middleware that adds the standard hardening headers to
+    every response. Cheap defense-in-depth on top of the existing
+    CSRF / SameSite / rate-limit protections.
+
+    - Cache-Control: no-store on authenticated HTML so browser back
+      buttons / forward proxies cannot replay an admin page that
+      contains an API token (e.g. /servers/create after validation
+      failure now re-renders with the typed token in the input).
+    - X-Content-Type-Options: nosniff stops IE/old-browser MIME
+      guessing tricks.
+    - X-Frame-Options: DENY blocks clickjacking by refusing to be
+      embedded in another site's iframe.
+    - Referrer-Policy: same-origin keeps token names / URL paths
+      out of the Referer header on outbound clicks.
+    - Strict-Transport-Security (only when TLS is on) tells the
+      browser HTTPS for next 6 months.
+    """
+
+    def __init__(self, app: Starlette, *, tls_enabled: bool = False) -> None:
+        self.app = app
+        self.state = app.state
+        self.tls_enabled = tls_enabled
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "") or ""
+        # Static files can be cached normally - they are public, no
+        # secrets, and forcing no-store would tank performance.
+        is_static = path.startswith("/static/")
+
+        async def _wrapped_send(event):
+            if event["type"] == "http.response.start":
+                headers = list(event.get("headers", []))
+                # Don't double-add - some endpoints already set
+                # specific cache directives (login redirect, etc.).
+                seen = {h[0].lower() for h in headers}
+                add: list[tuple[bytes, bytes]] = []
+                if not is_static:
+                    if b"cache-control" not in seen:
+                        add.append((b"cache-control", b"no-store, no-cache, must-revalidate"))
+                if b"x-content-type-options" not in seen:
+                    add.append((b"x-content-type-options", b"nosniff"))
+                if b"x-frame-options" not in seen:
+                    add.append((b"x-frame-options", b"DENY"))
+                if b"referrer-policy" not in seen:
+                    add.append((b"referrer-policy", b"same-origin"))
+                if b"content-security-policy" not in seen:
+                    # what holds for every page; the template previews set a stricter one
+                    add.append((b"content-security-policy", _PORTAL_CSP))
+                if self.tls_enabled and b"strict-transport-security" not in seen:
+                    # 6 months, no preload / subdomains - safe default
+                    # for self-hosted deployments behind their own DNS.
+                    add.append((b"strict-transport-security", b"max-age=15552000"))
+                event = dict(event)
+                event["headers"] = headers + add
+            await send(event)
+
+        await self.app(scope, receive, _wrapped_send)
+
+
+class _CsrfMiddleware:
+    """ASGI middleware: validate CSRF token on unsafe methods.
+
+    SameSite=Strict session cookies are our first line of defense, but on
+    older browsers and in subdomain-overlap scenarios they are not
+    sufficient. This double-submit token check requires every unsafe
+    request (POST/PUT/PATCH/DELETE) to carry a `csrf_token` form field
+    (or `X-CSRF-Token` header) that matches the authenticated session's
+    token. Unauthenticated POSTs (login) and health endpoints are
+    allowed through.
+    """
+
+    EXEMPT_PATHS = {"/login", "/health", "/api/mcp-status", "/api/server-status"}
+    UNSAFE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+    def __init__(self, app: Starlette) -> None:
+        self.app = app
+        self.state = app.state
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET")
+        path = scope.get("path", "")
+        if method not in self.UNSAFE_METHODS or path in self.EXEMPT_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        # Extract session cookie + its CSRF token (if authenticated)
+        admin_app = self.state.admin_app if hasattr(self.state, "admin_app") else None
+        headers = dict(scope.get("headers", []))
+        cookie = b"; ".join(v for k, v in scope.get("headers", []) if k == b"cookie").decode("latin-1")
+        # The handlers read the cookie as Starlette does (the last of a name wins); this
+        # check must judge the same session. Two admin_session cookies are refused: one
+        # planted from a sibling subdomain in front of the real one passed this check
+        # unchecked while the handler acted on the real session.
+        from starlette.requests import cookie_parser
+        sent = [part.strip().partition("=")[0].strip() for part in cookie.split(";")]
+        if sent.count("admin_session") > 1:
+            await send({"type": "http.response.start", "status": 403,
+                        "headers": [(b"content-type", b"text/plain; charset=utf-8")]})
+            await send({"type": "http.response.body",
+                        "body": b"More than one admin_session cookie; clear the cookies of this site and log in again."})
+            return
+        session_token = cookie_parser(cookie).get("admin_session", "")
+
+        session = None
+        if admin_app is not None and session_token:
+            session = admin_app.sessions.validate_session(session_token)
+
+        if session is None:
+            # Unauthenticated POST to a protected endpoint - let the
+            # downstream auth check return 401/303, no CSRF to validate.
+            await self.app(scope, receive, send)
+            return
+
+        # Extract submitted token from header or form body.
+        submitted = headers.get(b"x-csrf-token", b"").decode()
+        if not submitted:
+            # Read body for form submissions. We have to buffer the body
+            # and re-emit it to downstream so form handlers still see it.
+            body = b""
+            more_body = True
+            while more_body:
+                msg = await receive()
+                if msg["type"] == "http.request":
+                    body += msg.get("body", b"")
+                    more_body = msg.get("more_body", False)
+                else:
+                    break
+            content_type = headers.get(b"content-type", b"").decode().split(";")[0].strip()
+            if content_type == "application/x-www-form-urlencoded":
+                from urllib.parse import parse_qs
+                try:
+                    fields = parse_qs(body.decode("utf-8", errors="replace"))
+                    submitted = fields.get("csrf_token", [""])[0]
+                except Exception:
+                    submitted = ""
+            elif content_type == "multipart/form-data":
+                # Cheap scan for the csrf_token field without fully
+                # parsing the multipart body (that is done downstream).
+                marker = b'name="csrf_token"'
+                idx = body.find(marker)
+                if idx != -1:
+                    tail = body[idx + len(marker):]
+                    # Skip CRLF CRLF separating headers from value
+                    sep = tail.find(b"\r\n\r\n")
+                    if sep != -1:
+                        val_start = sep + 4
+                        val_end = tail.find(b"\r\n", val_start)
+                        if val_end != -1:
+                            submitted = tail[val_start:val_end].decode(errors="replace")
+
+            # Re-emit the buffered body to downstream handlers.
+            async def replay() -> dict:
+                return {"type": "http.request", "body": body, "more_body": False}
+
+            original_receive = receive
+            sent = {"done": False}
+
+            async def new_receive():
+                if not sent["done"]:
+                    sent["done"] = True
+                    return await replay()
+                return await original_receive()
+
+            receive = new_receive
+
+        import hmac as _hmac
+        if not submitted or not _hmac.compare_digest(submitted, session.csrf_token):
+            logger.warning("CSRF validation failed for user '%s' path=%s", session.user, path)
+            resp = JSONResponse(
+                {"error": "csrf_token_invalid", "error_description": "CSRF token missing or invalid"},
+                status_code=403,
+            )
+            await resp(scope, receive, send)
+            return
+
+        await self.app(scope, receive, send)
+
+
+# Handle to the running AdminApp, set in AdminApp.__init__. Lets code
+# outside the admin package (the OAuth client persister in server.py)
+# refresh the restart-drift baseline after a runtime config write that
+# does not actually require a restart. None when the admin portal is
+# disabled - callers treat that as a no-op.
+_LIVE_ADMIN_APP: "AdminApp | None" = None
+
+
+def refresh_config_baseline() -> None:
+    """The process has already taken what it just wrote to config.toml
+    (a dynamically registered OAuth client): the file is not "changed
+    outside the portal" and nothing waits for a restart because of it.
+
+    No-op when the admin portal is not running. See issue #69.
+    """
+    app = _LIVE_ADMIN_APP
+    if app is not None:
+        app._snapshot_config()
+
+
+class AdminApp:
+    """Admin portal application.
+
+    Wraps a Starlette app with session auth and Jinja2 template rendering.
+    CSRF protection via SameSite=Strict session cookies.
+    """
+
+    def __init__(
+        self,
+        config: AppConfig,
+        config_path: str,
+        client_manager: ClientManager,
+        token_store: TokenStore,
+        oauth_provider: object | None = None,
+        reloader: object | None = None,
+        health_monitor: object | None = None,
+    ) -> None:
+        self.config = config
+        self.config_path = config_path
+        self.client_manager = client_manager
+        self.token_store = token_store
+        # Optional reference to the in-process OAuth 2.1 provider so the
+        # admin UI can list / revoke registered clients and see live
+        # access-token / refresh-token counts.  ``None`` when [oauth] is
+        # disabled - the OAuth Clients page handles that by showing an
+        # informational empty state instead of failing.
+        self.oauth_provider = oauth_provider
+
+        # Session management
+        import secrets
+        signing_key = secrets.token_hex(32)
+        self.sessions = SessionManager(signing_key)
+        self.rate_limiter = LoginRateLimiter()
+        self._flash_signing_key = secrets.token_bytes(32)
+
+        # Trusted reverse proxies from config; X-Forwarded-* is only
+        # honored when the direct peer is in this list (_ForwardedMiddleware).
+        trusted_cfg = getattr(config.server, "trusted_proxies", None) or []
+        self.trusted_proxies = list(trusted_cfg)
+        # the MCP endpoint logs an entry that is not an address or a network;
+        # a configuration reload puts a new list in (_on_config_applied)
+        from zabbix_mcp.config import LiveProxyMatcher
+        self.is_trusted_proxy = LiveProxyMatcher(self.trusted_proxies, warn=False)
+
+        # What a changed config.toml means for the running server: most of it
+        # is applied when it is saved, the rest waits for a restart and is
+        # listed (zabbix_mcp.reload). The server hands its reloader in; one
+        # of our own serves a portal built without a server (tests).
+        if reloader is None:
+            from zabbix_mcp.reload import ConfigReloader
+            reloader = ConfigReloader(config, config_path)
+        self.reloader = reloader
+        self.reloader.on_apply("The admin portal", self._on_config_applied)
+        self.health_monitor = health_monitor
+        # Kept for the views that still set it; the banner goes by
+        # reloader.pending (see _compute_restart_needed).
+        self.restart_needed = False
+        # Expose the live instance so runtime config writers that do NOT
+        # need a restart (OAuth dynamic client registration) can refresh
+        # the baseline instead of tripping the drift detector - issue #69.
+        global _LIVE_ADMIN_APP
+        _LIVE_ADMIN_APP = self
+        self.start_time = datetime.now()
+
+        # Jinja2 environment
+        self.jinja = jinja2.Environment(
+            loader=jinja2.FileSystemLoader(str(TEMPLATE_DIR)),
+            autoescape=True,
+        )
+
+        # Build Starlette app
+        self.app = self._build_app()
+
+        # Background update checker - polls GitHub releases hourly,
+        # surfaces "vX.Y available" banner. Operator can disable via
+        # [admin].update_check_enabled = false in config.toml.
+        try:
+            from zabbix_mcp.admin.update_check import get_checker
+            update_check_enabled = True
+            try:
+                from zabbix_mcp.admin.config_writer import load_config_document, TOMLKIT_AVAILABLE
+                if TOMLKIT_AVAILABLE:
+                    doc = load_config_document(self.config_path)
+                    update_check_enabled = bool(
+                        doc.get("admin", {}).get("update_check_enabled", True)
+                    )
+            except Exception:
+                pass
+            get_checker().start(enabled=update_check_enabled)
+        except Exception as exc:
+            logger.debug("Update checker not started: %s", exc)
+
+    def _snapshot_config(self) -> None:
+        """The running process already holds what was just written to
+        config.toml (issue #69: dynamic OAuth client registration appends an
+        ``[oauth_clients.<id>]`` section so the client survives the next
+        boot - the provider has it in memory, so neither a restart nor an
+        "apply" is owed for it).
+        """
+        try:
+            # not while the file holds edits made by hand that were never applied:
+            # marking it "applied" would hide them, and the next save would then
+            # apply them on the quiet
+            if not self.reloader.outside_pending:
+                self.reloader.mark_applied()
+        except Exception:
+            # Never let this break startup or a registration.
+            pass
+
+    def _compute_restart_needed(self) -> bool:
+        """Whether a saved setting waits for a restart.
+
+        Since v1.45 a change is applied when it is saved, and only the
+        settings that cannot be changed in a running process (the listen
+        address and port, the tool catalog, ...) wait. Which ones wait is
+        compared against what the server started with, so putting the old
+        value back clears the banner without a restart (reported
+        2026-04-17: "I removed changes that required restart. Why ask me
+        to still do that").
+        """
+        return bool(self.reloader.pending)
+
+    def config_state(self) -> dict:
+        """What the header, the banners and the dashboard say about the configuration."""
+        r = self.reloader
+        try:
+            file_changed = r.file_changed()
+            file_error = r.file_broken()
+        except Exception:
+            file_changed, file_error = False, ""
+        last = r.last
+        return {
+            "pending": list(r.pending),
+            "file_changed": file_changed and not file_error,
+            "file_error": file_error,
+            "last_at": datetime.fromtimestamp(last.at).strftime("%Y-%m-%d %H:%M:%S") if last else "",
+            "last_source": (last.source if last else ""),
+            "last_user": (last.user if last else ""),
+            "last_ok": (last.ok if last else True),
+            "last_summary": (last.summary() if last else ""),
+        }
+
+    def apply_config(self, user: str = "", source: str = "portal", ip: str = ""):
+        """Take config.toml as it is now into the running server.
+
+        Every view that writes the file calls this afterwards. Returns the
+        ``ReloadResult``; ``saved_message`` turns it into what the operator reads.
+        """
+        result = self.reloader.apply(source=source, user=user)
+        if source != "portal" or not result.ok:
+            try:
+                from zabbix_mcp.admin.audit_writer import write_audit
+                write_audit(
+                    "config_reload", user=user, target_type="config",
+                    details={"ok": result.ok, "source": source, "summary": result.summary()[:400]}, ip=ip)
+            except Exception:
+                logger.debug("Could not audit the configuration reload", exc_info=True)
+        return result
+
+    def saved_message(self, text: str, user: str = "", ip: str = "") -> tuple[str, str]:
+        """Apply the file just saved and say what became of it: (message, flash type).
+
+        *text* is what was done ("Server 'x' added."). Appended: nothing when
+        it is all in effect, what waits for a restart, or why it was not applied.
+        """
+        r = self.reloader
+        if r.outside_pending:
+            # the save itself is on disk, but the file also holds edits made by hand
+            # that nobody asked to apply: nothing is applied until "Apply now"
+            return (f"{text} config.toml also holds changes made outside the portal that were "
+                    "never applied, so this save waits with them (a token change is in effect). "
+                    "\"Apply now\" at the top of the page applies all of it."), "warning"
+        if r.last is not None and r.last.source == "save" and not r.file_changed():
+            # the server applied this save when the file was written (config_writer's
+            # listener); its result is the one to report, a second apply would find nothing
+            result = r.last
+            if not result.ok:
+                self.apply_config(user=user, ip=ip)      # for the audit entry of the failure
+        else:
+            result = self.apply_config(user=user, ip=ip)
+        if not result.ok:
+            message, kind = f"{text} Saved, but not applied: {result.error}", "warning"
+        elif result.pending:
+            waiting = ", ".join(c.label for c in result.pending)
+            message, kind = f"{text} Waiting for a restart: {waiting}.", "warning"
+        else:
+            message, kind = f"{text} In effect now, no restart needed.", "success"
+        if result.ok and result.warnings:
+            message, kind = message + " " + " ".join(result.warnings), "warning"
+        # render() drops a flash cookie longer than 500 characters
+        return (message if len(message) <= 480 else message[:477] + "..."), kind
+
+    def _on_config_applied(self, result: object, info: dict) -> None:
+        """The portal's own part of a configuration reload."""
+        changed = info.get("changed", set())
+        if "server.trusted_proxies" in changed:
+            self.trusted_proxies = list(self.config.server.trusted_proxies or [])
+            self.is_trusted_proxy.update(self.trusted_proxies)
+        if "admin.update_check_enabled" in changed:
+            try:
+                from zabbix_mcp.admin.update_check import get_checker
+                enabled = bool(((info.get("raw") or {}).get("admin") or {}).get("update_check_enabled", True))
+                get_checker().start(enabled=enabled)
+            except Exception:
+                logger.debug("Update checker not switched", exc_info=True)
+        if getattr(result, "source", "") == "SIGHUP":
+            # A reload by signal (systemctl reload, install.sh reload). One asked
+            # for in the portal is audited by apply_config, with the user and the
+            # address; a save in the portal has an audit entry of its own.
+            try:
+                from zabbix_mcp.admin.audit_writer import write_audit
+                write_audit("config_reload", user=getattr(result, "user", "") or "", target_type="config",
+                            details={"ok": True, "source": result.source, "summary": result.summary()[:400]})
+            except Exception:
+                logger.debug("Could not audit the configuration reload", exc_info=True)
+
+    def _build_app(self) -> Starlette:
+        from zabbix_mcp.admin.views.dashboard import dashboard
+        from zabbix_mcp.admin.views.tokens import token_list, token_create, token_detail, token_revoke, token_delete, token_bulk_delete, token_regenerate
+        from zabbix_mcp.admin.views.users import user_list, user_create, user_detail, user_delete, user_bulk_delete
+        from zabbix_mcp.admin.views.servers import servers_view, server_create, server_edit, server_delete, server_test, server_restart, server_test_new
+        from zabbix_mcp.admin.views.templates import template_list, template_create, template_edit, template_preview, template_delete, template_generate, template_bulk_delete
+        from zabbix_mcp.admin.views.settings import settings_view, settings_update
+        from zabbix_mcp.admin.views.uploads import upload_logo, upload_tls_cert, upload_tls_key
+        from zabbix_mcp.admin.views.audit import audit_view, audit_export
+        from zabbix_mcp.admin.views.wizard import wizard_view
+        from zabbix_mcp.admin.views.usage import usage_api, usage_export, usage_view
+        from zabbix_mcp.admin.views.oauth_clients import (
+            oauth_clients_list, oauth_client_detail, oauth_client_revoke,
+            oauth_client_scope_update, oauth_client_settings_update, oauth_enable,
+        )
+
+        routes = [
+            Route("/health", self._admin_health, methods=["GET"]),
+            Route("/api/mcp-status", self._mcp_status, methods=["GET"]),
+            Route("/api/server-status", self._server_status, methods=["GET"]),
+            Route("/api/check-updates", self._check_updates, methods=["POST"]),
+            Route("/api/health", self._health_api, methods=["GET"]),
+            Route("/usage", usage_view, methods=["GET"]),
+            Route("/usage/export", usage_export, methods=["GET"]),
+            Route("/api/usage", usage_api, methods=["GET"]),
+            Route("/config/reload", self._config_reload, methods=["POST"]),
+            Route("/login", self._login, methods=["GET", "POST"]),
+            Route("/logout", self._logout, methods=["POST"]),
+            Route("/", dashboard),
+            Route("/wizard", wizard_view, methods=["GET"]),
+            Route("/tokens", token_list),
+            Route("/tokens/create", token_create, methods=["GET", "POST"]),
+            Route("/tokens/bulk-delete", token_bulk_delete, methods=["POST"]),
+            Route("/tokens/{token_id}", token_detail, methods=["GET", "POST"]),
+            Route("/tokens/{token_id}/revoke", token_revoke, methods=["POST"]),
+            Route("/tokens/{token_id}/regenerate", token_regenerate, methods=["POST"]),
+            Route("/tokens/{token_id}/delete", token_delete, methods=["POST"]),
+            Route("/users", user_list),
+            Route("/users/create", user_create, methods=["GET", "POST"]),
+            Route("/users/bulk-delete", user_bulk_delete, methods=["POST"]),
+            Route("/users/{username}", user_detail, methods=["GET", "POST"]),
+            Route("/users/{username}/delete", user_delete, methods=["POST"]),
+            Route("/servers", servers_view),
+            Route("/servers/create", server_create, methods=["POST"]),
+            Route("/servers/{server_name}/edit", server_edit, methods=["GET", "POST"]),
+            Route("/servers/{server_name}/delete", server_delete, methods=["POST"]),
+            Route("/servers/restart", server_restart, methods=["POST"]),
+            Route("/servers/test-new", server_test_new, methods=["POST"]),
+            Route("/servers/{server_name}/test", server_test, methods=["POST"]),
+            Route("/templates", template_list),
+            Route("/templates/create", template_create, methods=["GET", "POST"]),
+            Route("/templates/bulk-delete", template_bulk_delete, methods=["POST"]),
+            Route("/templates/generate", template_generate, methods=["POST"]),
+            Route("/templates/preview", template_preview, methods=["POST"]),
+            Route("/templates/{template_id}", template_edit, methods=["GET", "POST"]),
+            Route("/templates/{template_id}/preview", template_preview, methods=["GET", "POST"]),
+            Route("/templates/{template_id}/delete", template_delete, methods=["POST"]),
+            Route("/settings", settings_view, methods=["GET"]),
+            Route("/settings/upload/logo", upload_logo, methods=["POST"]),
+            Route("/settings/upload/tls_cert", upload_tls_cert, methods=["POST"]),
+            Route("/settings/upload/tls_key", upload_tls_key, methods=["POST"]),
+            Route("/settings/{section}", settings_update, methods=["POST"]),
+            Route("/audit", audit_view),
+            Route("/audit/export", audit_export),
+            Route("/oauth-clients", oauth_clients_list, methods=["GET"]),
+            Route("/oauth-clients/enable", oauth_enable, methods=["POST"]),
+            Route("/oauth-clients/{client_id}", oauth_client_detail, methods=["GET"]),
+            Route("/oauth-clients/{client_id}/scope", oauth_client_scope_update, methods=["POST"]),
+            Route("/oauth-clients/{client_id}/settings", oauth_client_settings_update, methods=["POST"]),
+            Route("/oauth-clients/{client_id}/revoke", oauth_client_revoke, methods=["POST"]),
+            Mount("/static", app=StaticFiles(directory=str(STATIC_DIR)), name="static"),
+        ]
+
+        async def not_found(request: Request, exc: Exception) -> Response:
+            """Redirect 404s to dashboard (if logged in) or login."""
+            if request.method == "GET":
+                session = self._get_session(request)
+                if session:
+                    return RedirectResponse("/", status_code=303)
+                return RedirectResponse("/login", status_code=303)
+            return HTMLResponse("Not Found", status_code=404)
+
+        app = Starlette(routes=routes, exception_handlers={404: not_found})
+        app.state.admin_app = self
+
+        # Wrap (innermost first):
+        #   1. CSRF validates the body
+        #   2. POST rate limit rejects before body decode
+        #   3. Security headers add Cache-Control / X-Frame / nosniff
+        #      / Referrer-Policy / HSTS to every response (and short-
+        #      circuit doesn't strip them - the wrapped send hook
+        #      runs after the inner app produces the response).
+        tls_on = bool(getattr(self.config.server, "tls_cert_file", None))
+        csrf_app = _CsrfMiddleware(app)
+        rate_app = _PostRateLimitMiddleware(csrf_app)
+        #   4. Body size: nothing reads more of a request than its form may hold
+        limited_app = _BodyLimitMiddleware(rate_app)
+        headers_app = _SecurityHeadersMiddleware(limited_app, tls_enabled=tls_on)
+        #   5. outermost: the client and the scheme a trusted proxy reports
+        return _ForwardedMiddleware(headers_app, self.is_trusted_proxy)
+
+    def render(self, template_name: str, request: Request, context: dict | None = None, status_code: int = 200) -> HTMLResponse:
+        """Render a Jinja2 template with common context."""
+        ctx: dict[str, Any] = {
+            "version": __version__,
+            "server_name": "MCP: {}:{}/{}".format(
+                getattr(self.config, "_runtime_host", None) or self.config.server.host,
+                getattr(self.config, "_runtime_port", None) or self.config.server.port,
+                "sse" if (getattr(self.config, "_runtime_transport", None) or self.config.server.transport) == "sse" else "mcp",
+            ),
+            "current_user": "",
+            "active": "",
+            "flash_message": None,
+            "flash_type": "info",
+            "year": datetime.now().year,
+            "restart_needed": self._compute_restart_needed(),
+            "config_state": self.config_state(),
+        }
+        try:
+            from zabbix_mcp.admin.update_check import get_checker
+            ctx["update_info"] = get_checker().to_context()
+        except Exception:
+            ctx["update_info"] = {"available": False}
+        # Detect "host = 0.0.0.0 + no public_url" misconfig - on every
+        # page render so the operator sees the banner until they fix
+        # it. Cheap (just attribute reads, no I/O). When triggered we
+        # also pre-compute the bogus URL the server is currently
+        # advertising so the banner can quote it concretely.
+        srv = self.config.server
+        ctx["public_url_missing"] = (
+            srv.transport in ("http", "sse")
+            and srv.host in ("0.0.0.0", "::")
+            and not (getattr(srv, "public_url", "") or "").strip()
+        )
+        if ctx["public_url_missing"]:
+            scheme = "https" if srv.tls_cert_file else "http"
+            ctx["public_url_missing_advertised"] = f"{scheme}://{srv.host}:{srv.port}/"
+
+        # Session user
+        session = self._get_session(request)
+        if session:
+            ctx["current_user"] = session.user
+            ctx["current_user_role"] = session.role
+            ctx["csrf_token"] = session.csrf_token
+        else:
+            ctx["csrf_token"] = ""
+
+        # Consume flash message from cookie (set by redirects)
+        flash_cookie = request.cookies.get("_flash")
+        flash_type_cookie = request.cookies.get("_flash_type")
+        if flash_cookie and not ctx.get("flash_message"):
+            # Validate: only accept reasonable flash messages (prevents cookie injection XSS)
+            if len(flash_cookie) <= 500 and flash_type_cookie in (None, "info", "success", "warning", "danger"):
+                ctx["flash_message"] = flash_cookie
+                ctx["flash_type"] = flash_type_cookie or "info"
+
+        if context:
+            ctx.update(context)
+
+        template = self.jinja.get_template(template_name)
+        html = template.render(**ctx)
+        response = HTMLResponse(html, status_code=status_code)
+        # Clear flash cookies after consuming
+        if flash_cookie:
+            response.delete_cookie("_flash")
+            response.delete_cookie("_flash_type")
+        return response
+
+    @staticmethod
+    def flash_redirect(url: str, message: str, flash_type: str = "success", status_code: int = 303) -> RedirectResponse:
+        """Redirect with a flash message stored in a cookie."""
+        response = RedirectResponse(url, status_code=status_code)
+        response.set_cookie("_flash", message, max_age=10, httponly=True, samesite="strict")
+        response.set_cookie("_flash_type", flash_type, max_age=10, httponly=True, samesite="strict")
+        return response
+
+    def _get_session(self, request: Request):
+        """Extract and validate session from cookie.
+
+        The session is checked against config.toml on every request: a user that was
+        deleted, given another role, or whose password was changed is logged out at
+        once. Before, the session lived on for its 8 hours with the role it was
+        created with (a deleted admin could create a new admin).
+        """
+        token = request.cookies.get("admin_session")
+        if not token:
+            return None
+        session = self.sessions.validate_session(token)
+        if session is None:
+            return None
+        from zabbix_mcp.admin.auth import user_still_valid
+        if not user_still_valid(self.config_path, session.user, session.role, session.password_fingerprint or None):
+            self.sessions.destroy_session(token)
+            logger.info("Session of '%s' ended: the user was deleted or changed", session.user)
+            return None
+        return session
+
+    def require_auth(self, request: Request):
+        """Check auth, return session or raise redirect."""
+        session = self._get_session(request)
+        if not session:
+            return None
+        return session
+
+    async def _config_reload(self, request: Request) -> Response:
+        """Apply config.toml as it is on disk (it was edited outside the portal)."""
+        session = self.require_auth(request)
+        if not session or session.role != "admin":
+            return RedirectResponse("/", status_code=303)
+        client_ip = request.client.host if request.client else ""
+        import asyncio
+        result = await asyncio.to_thread(self.apply_config, session.user, "portal: reload", client_ip)
+        back = request.headers.get("referer") or "/"
+        from urllib.parse import urlsplit
+        back = urlsplit(back).path or "/"
+        if not result.ok:
+            return self.flash_redirect(back, "Not applied. " + result.summary()[:440], "danger")
+        text = "Configuration reloaded. " + result.summary()
+        return self.flash_redirect(back, text if len(text) <= 480 else text[:477] + "...",
+                                   "warning" if result.pending or result.warnings else "success")
+
+    async def _health_api(self, request: Request) -> Response:
+        """Health of the Zabbix servers for the dashboard (everything the monitor knows)."""
+        session = self._get_session(request)
+        if not session:
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        if self.health_monitor is None:
+            return JSONResponse({"health": "unknown", "zabbix_servers": {}})
+        import asyncio
+        return JSONResponse(await asyncio.to_thread(self.health_monitor.report))
+
+    async def _admin_health(self, request: Request) -> Response:
+        """Health check endpoint — no auth required."""
+        return JSONResponse({"status": "ok", "portal": "admin", "version": __version__})
+
+    async def _mcp_status(self, request: Request) -> Response:
+        """Proxy health check to MCP server — returns status for header indicator."""
+        session = self._get_session(request)
+        if not session:
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        import urllib.request
+        mcp_port = getattr(self.config, '_runtime_port', None) or self.config.server.port or 8080
+        # The MCP server speaks TLS when a certificate is configured: a plain
+        # http probe then showed "offline" for a server that was up. The
+        # certificate is for the public name, not for 127.0.0.1, and this is
+        # a probe of our own process, so it is not verified.
+        open_kwargs: dict[str, Any] = {"timeout": 3}
+        if self.config.server.tls_cert_file:
+            import ssl
+            url = f"https://127.0.0.1:{mcp_port}/health"
+            open_kwargs["context"] = ssl._create_unverified_context()
+        else:
+            url = f"http://127.0.0.1:{mcp_port}/health"
+        try:
+            req = urllib.request.Request(url, method="GET")
+            with urllib.request.urlopen(req, **open_kwargs) as resp:
+                import json
+                data = json.loads(resp.read())
+                # Calculate uptime
+                uptime_delta = datetime.now() - self.start_time
+                total_secs = int(uptime_delta.total_seconds())
+                days, remainder = divmod(total_secs, 86400)
+                hours, remainder = divmod(remainder, 3600)
+                minutes, _ = divmod(remainder, 60)
+                if days > 0:
+                    uptime_str = f"{days}d {hours}h {minutes}m"
+                elif hours > 0:
+                    uptime_str = f"{hours}h {minutes}m"
+                else:
+                    uptime_str = f"{minutes}m"
+                return JSONResponse({"status": "ok", "mcp": data, "uptime": uptime_str})
+        except Exception as e:
+            return JSONResponse({"status": "error", "error": str(e)}, status_code=503)
+
+    async def _server_status(self, request: Request) -> Response:
+        """Check all Zabbix servers in background — returns JSON for dashboard dots."""
+        session = self._get_session(request)
+        if not session:
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+        import asyncio
+        results = {}
+        monitor = self.health_monitor
+        if monitor is not None:
+            # What the health monitor already knows (zabbix_mcp.health): no
+            # new connection per page load. A server it has not seen yet
+            # (just added) is checked now.
+            def _known() -> list:
+                from zabbix_mcp.health import UNKNOWN
+                return [h if h.status != UNKNOWN else monitor.check(h.name) for h in monitor.servers()]
+            from zabbix_mcp.health import AUTH_FAILED, OK, _REASON_TEXT
+            for h in await asyncio.to_thread(_known):
+                if h.status == OK:
+                    results[h.name] = {"status": "online", "version": h.version}
+                elif h.status == AUTH_FAILED:
+                    results[h.name] = {
+                        "status": "token_error", "version": h.version,
+                        "error": "API online but authentication failed ("
+                                 + (_REASON_TEXT.get(h.reason) or "invalid token or credentials") + ")"}
+                else:
+                    text = _REASON_TEXT.get(h.reason, "")
+                    results[h.name] = {"status": "error",
+                                       "error": (f"{text}: {h.error}" if text else h.error)[:160]}
+                if h.status == OK and h.warnings():
+                    results[h.name]["warning"] = "; ".join(h.warnings())
+        else:
+            for name in self.client_manager.server_names:
+                try:
+                    result = await asyncio.to_thread(self.client_manager.check_connection, name)
+                    version = self.client_manager.get_version(name)
+                    if result.get("token_ok"):
+                        results[name] = {"status": "online", "version": version}
+                    else:
+                        results[name] = {"status": "token_error", "version": version, "error": "API online but authentication failed (invalid token or credentials)"}
+                except Exception as e:
+                    results[name] = {"status": "error", "error": str(e)[:100]}
+        # Sections skipped at config load: report the validation error
+        # instead of leaving the dashboard to guess "not configured".
+        # A restart cannot load these - the config has to be fixed
+        # first (issue #61).
+        try:
+            for name, reason in self.client_manager.skipped_servers.items():
+                results[name] = {"status": "config_error", "error": reason[:300]}
+        except Exception:
+            pass
+        return JSONResponse(results)
+
+    async def _check_updates(self, request: Request) -> Response:
+        """Force a fresh GitHub release poll, bypassing the throttle.
+
+        Wired to the "Check now" button on the admin portal header.
+        Any logged-in user may trigger it - the GitHub API is public
+        and the result is the same for every operator. CSRF check is
+        enforced by ``_CsrfMiddleware`` since this is a POST.
+        """
+        session = self._get_session(request)
+        if not session:
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+        try:
+            from zabbix_mcp.admin.update_check import get_checker
+        except Exception as exc:
+            return JSONResponse({"ok": False, "reason": "import_failed", "error": str(exc)[:200]}, status_code=500)
+        # Run the synchronous force-check on a worker thread so the
+        # event loop is not blocked for HTTP_TIMEOUT_SECONDS.
+        import asyncio
+        result = await asyncio.to_thread(get_checker().force_check)
+        return JSONResponse(result)
+
+    async def _login(self, request: Request) -> Response:
+        """Handle login GET (form) and POST (submit)."""
+        if request.method == "GET":
+            # Already logged in?
+            if self._get_session(request):
+                return RedirectResponse("/", status_code=303)
+            return self.render("login.html", request)
+
+        # POST — process login
+        form = await request.form()
+        username = str(form.get("username", ""))
+        password = str(form.get("password", ""))
+        client_ip = request.client.host if request.client else "unknown"
+        if len(username) > 64 or len(password) > 1024:
+            # No account has such a name. Refused before it is logged: the
+            # name of a failed login goes to the audit log and the server
+            # log, and a megabyte of it per attempt pushed real entries out.
+            self.rate_limiter.check(client_ip)
+            return self.render("login.html", request, {
+                "error": "Invalid username or password.",
+            }, status_code=401)
+
+        # Rate limit check
+        if not self.rate_limiter.check(client_ip):
+            return self.render("login.html", request, {
+                "error": "Too many login attempts. Please wait 5 minutes.",
+            }, status_code=429)
+
+        # Validate credentials against config
+        from zabbix_mcp.admin.auth import verify_password
+        admin_users = getattr(self.config, "_admin_users", {})
+
+        # Also check raw config for [admin.users.*]
+        if not admin_users:
+            from zabbix_mcp.admin.config_writer import load_config_document, TOMLKIT_AVAILABLE
+            if TOMLKIT_AVAILABLE:
+                try:
+                    doc = load_config_document(self.config_path)
+                    admin_section = doc.get("admin", {})
+                    users_section = admin_section.get("users", {})
+                    admin_users = {k: dict(v) for k, v in users_section.items()}
+                except Exception:
+                    pass
+
+        user_data = admin_users.get(username)
+        from zabbix_mcp.admin.auth import verify_password_timed
+        if not verify_password_timed(password, (user_data or {}).get("password_hash") or None) or not user_data:
+            self.rate_limiter.record_attempt(client_ip)
+            logger.warning("Failed login attempt for user '%s' from %s", username, client_ip)
+            write_audit("login_failure", user=username, ip=client_ip)
+            return self.render("login.html", request, {
+                "error": "Invalid username or password.",
+            }, status_code=401)
+
+        # Success - rotate the session ID. If an attacker pre-planted an
+        # `admin_session` cookie on the victim's browser (subdomain or
+        # MITM-before-TLS scenario), destroy that old server-side entry
+        # before we set the new one so they cannot "resume" as us.
+        old_token = request.cookies.get("admin_session")
+        if old_token:
+            self.sessions.destroy_session(old_token)
+
+        self.rate_limiter.reset(client_ip)
+        role = user_data.get("role", "viewer")
+        from zabbix_mcp.admin.auth import password_fingerprint
+        session_token = self.sessions.create_session(
+            username, role, client_ip, password_fingerprint(user_data.get("password_hash", "")))
+        logger.info("Admin login: user '%s' from %s (role: %s)", username, client_ip, role)
+        write_audit("login_success", user=username, details={"role": role}, ip=client_ip)
+
+        # Fire a fresh GitHub release poll on every successful login
+        # (no-op if the feature is disabled or the cache is younger
+        # than CHECK_INTERVAL_SECONDS). The check runs in a daemon
+        # thread so the login redirect response doesn't wait for it.
+        try:
+            from zabbix_mcp.admin.update_check import get_checker
+            get_checker().trigger_async()
+        except Exception:
+            pass
+
+        response = RedirectResponse("/", status_code=303)
+        # Defense-in-depth: SameSite=Strict blocks most CSRF. The
+        # _CsrfMiddleware adds a per-session double-submit token check
+        # for unsafe methods. HttpOnly keeps the token out of JS.
+        response.set_cookie(
+            "admin_session",
+            session_token,
+            httponly=True,
+            samesite="strict",
+            secure=request.url.scheme == "https",
+            max_age=self.sessions.SESSION_DURATION,
+        )
+        return response
+
+    async def _logout(self, request: Request) -> Response:
+        """Handle logout."""
+        token = request.cookies.get("admin_session")
+        if token:
+            session = self.sessions.validate_session(token)
+            if session:
+                write_audit("logout", user=session.user, ip=request.client.host if request.client else "")
+            self.sessions.destroy_session(token)
+        response = RedirectResponse("/login", status_code=303)
+        response.delete_cookie("admin_session")
+        return response
